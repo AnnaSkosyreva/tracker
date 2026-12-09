@@ -1,0 +1,17 @@
+# Данные и служебные файлы
+budget.db
+budget.db-journal
+budget.db-wal
+budget.db-shm
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# Редакторы и система
+.vscode/
+.idea/
+.DS_Store
