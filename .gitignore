@@ -11,7 +11,8 @@ __pycache__/
 venv/
 .env
 
-# Редакторы и система
+# Тесты и редакторы
+.pytest_cache/
 .vscode/
 .idea/
 .DS_Store

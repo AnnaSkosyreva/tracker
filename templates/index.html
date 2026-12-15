@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="{{ csrf_token() }}">
   <title>Баланс — трекер бюджета</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231b2a23'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='Georgia,serif' font-size='18' fill='%23f5efe2'%3E₽%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -20,17 +21,22 @@
       <nav class="main-nav" aria-label="Разделы">
         <a href="#/overview" data-nav="overview">Обзор</a>
         <a href="#/transactions" data-nav="transactions">Операции</a>
+        <a href="#/analytics" data-nav="analytics">Аналитика</a>
         <a href="#/planning" data-nav="planning">Планирование</a>
         <a href="#/settings" data-nav="settings">Настройки</a>
       </nav>
+      <div id="user-menu" class="user-menu"></div>
     </div>
   </header>
+
+  <div id="guest-banner" class="guest-banner" hidden></div>
 
   <main id="view" class="view" tabindex="-1"></main>
 
   <nav class="bottom-nav" aria-label="Разделы (мобильная навигация)">
     <a href="#/overview" data-nav="overview"><span class="bn-icon">◎</span>Обзор</a>
     <a href="#/transactions" data-nav="transactions"><span class="bn-icon">⇄</span>Операции</a>
+    <a href="#/analytics" data-nav="analytics"><span class="bn-icon">◔</span>Аналитика</a>
     <a href="#/planning" data-nav="planning"><span class="bn-icon">◫</span>План</a>
     <a href="#/settings" data-nav="settings"><span class="bn-icon">⚙</span>Настройки</a>
   </nav>

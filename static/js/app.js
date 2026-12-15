@@ -1,18 +1,22 @@
 'use strict';
 
 /* =========================================================================
-   Баланс — трекер бюджета. Фронтенд: hash-роутинг, четыре раздела.
-   Соответствует ТЗ info/budget-tracker-spec.md (разделы 4–5).
+   Баланс — трекер бюджета. Фронтенд: hash-роутинг, разделы «Обзор»,
+   «Операции», «Аналитика», «Планирование», «Настройки», экраны входа.
    ========================================================================= */
 
 const MONTHS = ['январь', 'февраль', 'март', 'апрель', 'май', 'июнь',
   'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'];
+const MONTHS_SHORT = ['янв', 'фев', 'мар', 'апр', 'май', 'июн',
+  'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
 
 const STATUS_TEXT = {
   ok: 'В пределах лимита',
   near: 'Приближается к лимиту',
   over: 'Лимит превышен',
 };
+
+const PUBLIC_ROUTES = new Set(['login', 'register', 'forgot-password', 'reset-password']);
 
 const state = {
   month: currentMonth(),
@@ -22,6 +26,8 @@ const state = {
   opPage: 1,
   budgetItems: [],
   hist: { from: '', to: '', type: '', category: '', q: '', page: 1, items: [], total: 0, pages: 1 },
+  user: null,
+  analytics: { months: 12, catType: 'expense', cmp: null, cmpResult: null },
 };
 
 /* --------------------------- Утилиты --------------------------- */
@@ -58,6 +64,11 @@ function monthLabel(month) {
   return `${MONTHS[+month.slice(5, 7) - 1]} ${month.slice(0, 4)}`;
 }
 
+function monthShortLabel(month) {
+  const yy = month.slice(2, 4);
+  return `${MONTHS_SHORT[+month.slice(5, 7) - 1]} ${yy}`;
+}
+
 function dateLabel(iso) {
   return `${iso.slice(8, 10)}.${iso.slice(5, 7)}.${iso.slice(0, 4)}`;
 }
@@ -65,9 +76,16 @@ function dateLabel(iso) {
 function fmtMoney(n) {
   const negative = n < 0;
   const [int, frac] = Math.abs(n).toFixed(2).split('.');
-  const grouped = int.replace(/\B(?=(\d{3})+(?!\d))/g, '\u00a0');
+  const grouped = int.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
   const body = frac === '00' ? grouped : `${grouped},${frac}`;
-  return `${negative ? '−' : ''}${body}\u00a0₽`;
+  return `${negative ? '−' : ''}${body} ₽`;
+}
+
+function fmtCompact(n) {
+  const abs = Math.abs(n);
+  if (abs >= 1e6) return `${(n / 1e6).toFixed(abs % 1e6 === 0 ? 0 : 1).replace('.', ',')} млн`;
+  if (abs >= 1e3) return `${Math.round(n / 1e3)} тыс.`;
+  return String(Math.round(n));
 }
 
 function toast(message, isError = false) {
@@ -76,61 +94,50 @@ function toast(message, isError = false) {
   el.classList.toggle('error', isError);
   el.classList.add('show');
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => el.classList.remove('show'), 3200);
+  toast._t = setTimeout(() => el.classList.remove('show'), 3600);
 }
 
 /* --------------------------- API --------------------------- */
 
-let tokenPromise = null;
-
-function ensureToken() {
-  const saved = localStorage.getItem('bt_token');
-  if (saved) return Promise.resolve(saved);
-  if (!tokenPromise) {
-    tokenPromise = fetch('/api/auth/session', { method: 'POST' })
-      .then((r) => r.json())
-      .then((payload) => {
-        localStorage.setItem('bt_token', payload.data.token);
-        tokenPromise = null;
-        return payload.data.token;
-      })
-      .catch((err) => { tokenPromise = null; throw err; });
-  }
-  return tokenPromise;
+function csrfToken() {
+  return $('meta[name="csrf-token"]')?.content || '';
 }
 
-function forgetToken() {
-  localStorage.removeItem('bt_token');
-  tokenPromise = null;
+function setCsrfToken(token) {
+  if (!token) return;
+  const meta = $('meta[name="csrf-token"]');
+  if (meta) meta.content = token;
 }
 
-async function api(path, { method = 'GET', body } = {}, isRetry = false) {
-  const token = await ensureToken();
+async function api(path, { method = 'GET', body, retry = true } = {}) {
+  const headers = {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (method !== 'GET' && method !== 'HEAD') headers['X-CSRF-Token'] = csrfToken();
+
   let res;
   try {
     res = await fetch(path, {
       method,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-      },
+      headers,
+      credentials: 'same-origin',
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch {
     throw new Error('Нет связи с сервером, попробуйте ещё раз');
   }
 
-  // Сохранённый токен больше не действителен (например, базу пересоздали):
-  // забываем его, заводим новый и повторяем запрос один раз.
-  if (res.status === 401 && !isRetry) {
-    forgetToken();
-    return api(path, { method, body }, true);
+  // Сессия пропала (например, истёк срок): заводим гостевую и повторяем один раз.
+  const isAuthCall = path.startsWith('/api/auth/') || path.startsWith('/api/profile');
+  if (res.status === 401 && retry && !isAuthCall) {
+    const guestOk = await ensureGuest();
+    if (guestOk) return api(path, { method, body, retry: false });
   }
 
   let payload = null;
   try { payload = await res.json(); } catch { /* не JSON — считаем пустым */ }
   if (!res.ok) {
     const err = new Error(payload?.error?.message || 'Не удалось выполнить запрос');
+    err.code = payload?.error?.code;
     err.fields = payload?.error?.fields || {};
     err.status = res.status;
     throw err;
@@ -138,17 +145,16 @@ async function api(path, { method = 'GET', body } = {}, isRetry = false) {
   return payload;
 }
 
-async function downloadCsv(params = {}, isRetry = false) {
-  const token = await ensureToken();
+async function downloadCsv(params = {}) {
   const qs = new URLSearchParams(
     Object.entries(params).filter(([, v]) => v !== '' && v != null),
   ).toString();
-  const res = await fetch(`/api/export.csv${qs ? `?${qs}` : ''}`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (res.status === 401 && !isRetry) {
-    forgetToken();
-    return downloadCsv(params, true);
+  let res;
+  try {
+    res = await fetch(`/api/export.csv${qs ? `?${qs}` : ''}`, { credentials: 'same-origin' });
+  } catch {
+    toast('Не удалось выгрузить данные', true);
+    return;
   }
   if (!res.ok) { toast('Не удалось выгрузить данные', true); return; }
   const blob = await res.blob();
@@ -161,13 +167,101 @@ async function downloadCsv(params = {}, isRetry = false) {
   toast('Файл operations.csv сохранён');
 }
 
+/* --------------------------- Пользователь и сессия --------------------------- */
+
+function applyAuthPayload(data) {
+  if (!data) return;
+  if (data.csrf_token) setCsrfToken(data.csrf_token);
+  if (data.user !== undefined) state.user = data.user;
+  renderUserMenu();
+  renderGuestBanner();
+}
+
+async function ensureGuest() {
+  try {
+    const payload = await api('/api/auth/guest', { method: 'POST', body: {}, retry: false });
+    applyAuthPayload(payload.data);
+    return true;
+  } catch (err) {
+    toast(err.message, true);
+    return false;
+  }
+}
+
+async function refreshMe() {
+  try {
+    const payload = await api('/api/auth/me', { retry: false });
+    applyAuthPayload(payload.data);
+  } catch { /* не критично для текущего экрана */ }
+}
+
+function renderUserMenu() {
+  const el = $('#user-menu');
+  if (!el) return;
+  const u = state.user;
+  const route = currentRoute();
+  if (!u || PUBLIC_ROUTES.has(route)) { el.innerHTML = ''; return; }
+
+  if (u.is_guest) {
+    el.innerHTML = `
+      <a class="user-link" href="#/login">Войти</a>
+      <a class="btn btn-primary btn-sm" href="#/register">Регистрация</a>`;
+    return;
+  }
+
+  const name = u.display_name || u.email || 'Профиль';
+  el.innerHTML = `
+    <span class="user-name" title="${esc(u.email || '')}">${esc(name)}</span>
+    <a class="user-link" href="#/settings">Профиль</a>
+    <button class="btn btn-ghost btn-sm" id="logout-btn" type="button">Выйти</button>`;
+
+  $('#logout-btn').addEventListener('click', async () => {
+    try {
+      const payload = await api('/api/auth/logout', { method: 'POST', body: {} });
+      setCsrfToken(payload.data.csrf_token);
+      state.user = null;
+      await ensureGuest();
+      toast('Вы вышли из аккаунта');
+      if (location.hash === '#/login') render();
+      else location.hash = '#/login';
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+}
+
+function renderGuestBanner() {
+  const el = $('#guest-banner');
+  if (!el) return;
+  const u = state.user;
+  const route = currentRoute();
+  if (!u || !u.is_guest || PUBLIC_ROUTES.has(route)) {
+    el.hidden = true;
+    el.innerHTML = '';
+    return;
+  }
+  const g = u.guest || { left: 0, limit: 10 };
+  el.hidden = false;
+  el.innerHTML = `
+    <div class="guest-banner-inner">
+      <span>Гостевой режим: осталось <b>${g.left}</b> из ${g.limit} операций.
+        Зарегистрируйтесь, чтобы сохранить данные.</span>
+      <a class="btn btn-primary btn-sm" href="#/register">Зарегистрироваться</a>
+    </div>`;
+}
+
 /* --------------------------- Роутинг --------------------------- */
 
 const routes = {
   overview: renderOverview,
   transactions: renderTransactions,
+  analytics: renderAnalytics,
   planning: renderPlanning,
   settings: renderSettings,
+  login: renderLogin,
+  register: renderRegister,
+  'forgot-password': renderForgotPassword,
+  'reset-password': renderResetPassword,
 };
 
 function currentRoute() {
@@ -175,8 +269,15 @@ function currentRoute() {
   return routes[name] ? name : 'overview';
 }
 
+function routeParams() {
+  const query = location.hash.split('?')[1] || '';
+  return new URLSearchParams(query);
+}
+
 async function render() {
   const name = currentRoute();
+  const isPublic = PUBLIC_ROUTES.has(name);
+  document.body.classList.toggle('is-auth', isPublic);
   document.querySelectorAll('[data-nav]').forEach((a) => {
     a.classList.toggle('active', a.dataset.nav === name);
   });
@@ -187,10 +288,255 @@ async function render() {
   } catch (err) {
     view.innerHTML = '';
     toast(err.message, true);
+    if (err.status === 401 && !isPublic) {
+      location.hash = '#/login';
+      return;
+    }
   }
+  renderUserMenu();
+  renderGuestBanner();
+  window.scrollTo(0, 0);
 }
 
 window.addEventListener('hashchange', render);
+
+/* --------------------------- Экраны входа и регистрации --------------------------- */
+
+function authShell({ title, sub, body, wide = false }) {
+  return `
+    <section class="auth-wrap${wide ? ' wide' : ''}">
+      <div class="panel auth-card">
+        <a class="auth-logo" href="#/overview">
+          <span class="wordmark-mark">₽</span>
+          <span class="wordmark-text">Баланс<em>трекер бюджета</em></span>
+        </a>
+        <h1 class="auth-title">${title}</h1>
+        ${sub ? `<p class="panel-sub">${sub}</p>` : ''}
+        <div id="auth-error" class="auth-error" role="alert" hidden></div>
+        ${body}
+      </div>
+    </section>`;
+}
+
+function showAuthError(message) {
+  const box = $('#auth-error');
+  if (!box) return;
+  if (!message) { box.hidden = true; box.textContent = ''; return; }
+  box.hidden = false;
+  box.textContent = message;
+}
+
+function setFormBusy(form, busy) {
+  form.querySelectorAll('button, input, select').forEach((el) => { el.disabled = busy; });
+}
+
+function renderLogin() {
+  const view = $('#view');
+  view.innerHTML = authShell({
+    title: 'Вход',
+    sub: 'Войдите, чтобы открыть свои операции с любого устройства.',
+    body: `
+      <form id="login-form" class="auth-form" novalidate>
+        <div class="field" data-field="email">
+          <label for="a-email">Email</label>
+          <input id="a-email" name="email" type="email" autocomplete="email" placeholder="name@example.com">
+          <span class="error-text"></span>
+        </div>
+        <div class="field" data-field="password">
+          <label for="a-password">Пароль</label>
+          <input id="a-password" name="password" type="password" autocomplete="current-password">
+          <span class="error-text"></span>
+        </div>
+        <button class="btn btn-primary auth-submit" type="submit">Войти</button>
+      </form>
+      <div class="auth-links">
+        <a href="#/forgot-password">Забыли пароль?</a>
+        <span>Нет аккаунта? <a href="#/register">Зарегистрироваться</a></span>
+      </div>
+      <p class="auth-note">Можно продолжить без регистрации —
+        <a href="#/overview">вернуться в гостевой режим</a>.</p>`,
+  });
+
+  const form = $('#login-form');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    clearFieldErrors();
+    showAuthError('');
+    const payload = { email: form.email.value.trim(), password: form.password.value };
+    setFormBusy(form, true);
+    try {
+      const res = await api('/api/auth/login', { method: 'POST', body: payload, retry: false });
+      applyAuthPayload(res.data);
+      toast('Вы вошли в аккаунт');
+      location.hash = '#/overview';
+    } catch (err) {
+      showFieldErrors(err);
+      if (!Object.keys(err.fields || {}).length) showAuthError(err.message);
+      setFormBusy(form, false);
+    }
+  });
+}
+
+function renderRegister() {
+  const isGuest = state.user?.is_guest;
+  const view = $('#view');
+  view.innerHTML = authShell({
+    title: 'Регистрация',
+    sub: isGuest
+      ? 'Аккаунт создаётся на основе гостевого: все операции и лимиты сохранятся.'
+      : 'Email и пароль — всё, что нужно для начала.',
+    wide: true,
+    body: `
+      <form id="register-form" class="auth-form" novalidate>
+        <div class="field" data-field="display_name">
+          <label for="r-name">Имя (необязательно)</label>
+          <input id="r-name" name="display_name" type="text" maxlength="60" autocomplete="name" placeholder="Как к вам обращаться">
+          <span class="error-text"></span>
+        </div>
+        <div class="field" data-field="email">
+          <label for="r-email">Email</label>
+          <input id="r-email" name="email" type="email" autocomplete="email" placeholder="name@example.com">
+          <span class="error-text"></span>
+        </div>
+        <div class="field" data-field="password">
+          <label for="r-password">Пароль</label>
+          <input id="r-password" name="password" type="password" autocomplete="new-password" minlength="8" placeholder="Не короче 8 символов">
+          <span class="error-text"></span>
+        </div>
+        <div class="field field-check" data-field="consent">
+          <label class="check-label">
+            <input type="checkbox" name="consent" id="r-consent">
+            <span>Согласен(на) на обработку персональных данных в соответствии с 152-ФЗ</span>
+          </label>
+          <span class="error-text"></span>
+        </div>
+        <button class="btn btn-primary auth-submit" type="submit">Создать аккаунт</button>
+      </form>
+      <div class="auth-links">
+        <span>Уже есть аккаунт? <a href="#/login">Войти</a></span>
+      </div>`,
+  });
+
+  const form = $('#register-form');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    clearFieldErrors();
+    showAuthError('');
+    const payload = {
+      display_name: form.display_name.value.trim(),
+      email: form.email.value.trim(),
+      password: form.password.value,
+      consent: form.consent.checked,
+    };
+    setFormBusy(form, true);
+    try {
+      const res = await api('/api/auth/register', { method: 'POST', body: payload, retry: false });
+      applyAuthPayload(res.data);
+      toast('Аккаунт создан');
+      location.hash = '#/overview';
+    } catch (err) {
+      showFieldErrors(err);
+      if (!Object.keys(err.fields || {}).length) showAuthError(err.message);
+      setFormBusy(form, false);
+    }
+  });
+}
+
+function renderForgotPassword() {
+  const view = $('#view');
+  view.innerHTML = authShell({
+    title: 'Восстановление пароля',
+    sub: 'Укажите email аккаунта — пришлём ссылку для задания нового пароля. Ссылка действует 30 минут.',
+    body: `
+      <form id="forgot-form" class="auth-form" novalidate>
+        <div class="field" data-field="email">
+          <label for="f-email">Email</label>
+          <input id="f-email" name="email" type="email" autocomplete="email" placeholder="name@example.com">
+          <span class="error-text"></span>
+        </div>
+        <button class="btn btn-primary auth-submit" type="submit">Отправить ссылку</button>
+      </form>
+      <div id="forgot-done" class="auth-done" hidden></div>
+      <div class="auth-links">
+        <a href="#/login">Вернуться ко входу</a>
+      </div>`,
+  });
+
+  const form = $('#forgot-form');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    clearFieldErrors();
+    showAuthError('');
+    setFormBusy(form, true);
+    try {
+      const res = await api('/api/auth/forgot-password', {
+        method: 'POST', body: { email: form.email.value.trim() }, retry: false,
+      });
+      form.hidden = true;
+      const done = $('#forgot-done');
+      done.hidden = false;
+      done.textContent = res.data.message;
+    } catch (err) {
+      showFieldErrors(err);
+      if (!Object.keys(err.fields || {}).length) showAuthError(err.message);
+      setFormBusy(form, false);
+    }
+  });
+}
+
+function renderResetPassword() {
+  const token = routeParams().get('token') || '';
+  const view = $('#view');
+  view.innerHTML = authShell({
+    title: 'Новый пароль',
+    sub: 'Придумайте новый пароль для входа в аккаунт.',
+    body: `
+      <form id="reset-form" class="auth-form" novalidate>
+        <div class="field" data-field="password">
+          <label for="p-password">Новый пароль</label>
+          <input id="p-password" name="password" type="password" autocomplete="new-password" minlength="8" placeholder="Не короче 8 символов">
+          <span class="error-text"></span>
+        </div>
+        <div class="field" data-field="password2">
+          <label for="p-password2">Повторите пароль</label>
+          <input id="p-password2" name="password2" type="password" autocomplete="new-password">
+          <span class="error-text"></span>
+        </div>
+        <button class="btn btn-primary auth-submit" type="submit">Сохранить пароль</button>
+      </form>
+      <div class="auth-links">
+        <a href="#/forgot-password">Запросить новую ссылку</a>
+        <a href="#/login">Ко входу</a>
+      </div>`,
+  });
+
+  const form = $('#reset-form');
+  if (!token) {
+    showAuthError('В ссылке нет токена. Запросите восстановление пароля ещё раз.');
+  }
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    clearFieldErrors();
+    showAuthError('');
+    if (form.password.value !== form.password2.value) {
+      showFieldErrors({ fields: { password2: 'Пароли не совпадают' } });
+      return;
+    }
+    setFormBusy(form, true);
+    try {
+      const res = await api('/api/auth/reset-password', {
+        method: 'POST', body: { token, password: form.password.value }, retry: false,
+      });
+      applyAuthPayload(res.data);
+      toast('Пароль изменён, вы вошли в аккаунт');
+      location.hash = '#/overview';
+    } catch (err) {
+      showFieldErrors(err);
+      if (!Object.keys(err.fields || {}).length) showAuthError(err.message);
+      setFormBusy(form, false);
+    }
+  });
+}
 
 /* --------------------------- Общие блоки --------------------------- */
 
@@ -460,8 +806,8 @@ async function renderOpTab() {
         toast(kind === 'expense' ? 'Расход добавлен' : 'Доход добавлен');
       }
       state.editTx = null;
+      await refreshMe();
       await renderOpTab();
-      renderOverviewQuiet();
     } catch (err) {
       showFieldErrors(err);
       toast(err.message, true);
@@ -559,6 +905,7 @@ async function renderOpList(kind) {
         await api(`/api/transactions/${btn.dataset.del}`, { method: 'DELETE' });
         toast('Запись удалена');
         state.opPage = 1;
+        await refreshMe();
         await renderOpTab();
       } catch (err) {
         toast(err.message, true);
@@ -731,6 +1078,7 @@ async function loadHistory() {
         toast('Запись удалена');
         h.page = 1;
         h.items = [];
+        await refreshMe();
         await loadHistory();
       } catch (err) {
         toast(err.message, true);
@@ -741,6 +1089,286 @@ async function loadHistory() {
   $('#h-more')?.addEventListener('click', async () => {
     h.page += 1;
     try { await loadHistory(); } catch (err) { toast(err.message, true); }
+  });
+}
+
+/* --------------------------- Раздел: Аналитика --------------------------- */
+
+function niceStep(maxValue) {
+  const raw = maxValue / 4;
+  const pow = Math.pow(10, Math.floor(Math.log10(raw || 1)));
+  const norm = raw / pow;
+  let mult = 1;
+  if (norm > 5) mult = 10;
+  else if (norm > 2) mult = 5;
+  else if (norm > 1) mult = 2;
+  return mult * pow;
+}
+
+function buildMonthlyChart(items) {
+  const W = 720, H = 270, padL = 58, padR = 12, padT = 16, padB = 38;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const maxValue = Math.max(1, ...items.map((i) => Math.max(i.income, i.expense)));
+  const step = niceStep(maxValue);
+  const top = Math.ceil(maxValue / step) * step;
+  const ticks = [];
+  for (let v = 0; v <= top + step * 0.001; v += step) ticks.push(v);
+
+  const grid = ticks.map((v) => {
+    const y = padT + plotH - (v / top) * plotH;
+    return `
+      <line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" class="chart-grid"/>
+      <text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" class="chart-axis">${esc(fmtCompact(v))}</text>`;
+  }).join('');
+
+  const groupW = plotW / items.length;
+  const barW = Math.min(18, Math.max(3, groupW * 0.3));
+  const labelEvery = items.length > 16 ? 2 : 1;
+
+  const bars = items.map((item, idx) => {
+    const cx = padL + groupW * idx + groupW / 2;
+    const hInc = (item.income / top) * plotH;
+    const hExp = (item.expense / top) * plotH;
+    const yInc = padT + plotH - hInc;
+    const yExp = padT + plotH - hExp;
+    const label = idx % labelEvery === 0
+      ? `<text x="${cx.toFixed(1)}" y="${H - 14}" text-anchor="middle" class="chart-axis">${monthShortLabel(item.month)}</text>`
+      : '';
+    const title = `${monthLabel(item.month)}: доходы ${fmtMoney(item.income)}, расходы ${fmtMoney(item.expense)}`;
+    return `
+      <g>
+        <title>${esc(title)}</title>
+        <rect x="${(cx - barW - 1).toFixed(1)}" y="${yInc.toFixed(1)}" width="${barW.toFixed(1)}"
+              height="${Math.max(hInc, 0).toFixed(1)}" rx="3" class="chart-bar income"></rect>
+        <rect x="${(cx + 1).toFixed(1)}" y="${yExp.toFixed(1)}" width="${barW.toFixed(1)}"
+              height="${Math.max(hExp, 0).toFixed(1)}" rx="3" class="chart-bar expense"></rect>
+        ${label}
+      </g>`;
+  }).join('');
+
+  return `
+    <svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img"
+         aria-label="Динамика доходов и расходов по месяцам" preserveAspectRatio="xMidYMid meet">
+      ${grid}
+      <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" class="chart-base"/>
+      ${bars}
+    </svg>`;
+}
+
+async function renderAnalytics() {
+  const view = $('#view');
+  const an = state.analytics;
+  if (!an.cmp) {
+    const prev = shiftMonth(state.month, -1);
+    const [pf, pt] = monthBounds(prev);
+    const [cf, ct] = monthBounds(state.month);
+    an.cmp = { from1: pf, to1: pt, from2: cf, to2: ct };
+  }
+  const [dateFrom, dateTo] = monthBounds(state.month);
+  const cmp = an.cmp;
+
+  const [monthlyPayload, catsPayload, cmpPayload] = await Promise.all([
+    api(`/api/analytics/monthly?months=${an.months}&to=${state.month}`),
+    api(`/api/analytics/categories?from=${dateFrom}&to=${dateTo}&type=${an.catType}`),
+    api(`/api/analytics/compare?from1=${cmp.from1}&to1=${cmp.to1}&from2=${cmp.from2}&to2=${cmp.to2}`),
+  ]);
+  const monthly = monthlyPayload.data;
+  const cats = catsPayload.data;
+  const compare = cmpPayload.data;
+  an.cmpResult = compare;
+
+  const hasMonthlyData = monthly.items.some((i) => i.income > 0 || i.expense > 0);
+  const monthlyBlock = hasMonthlyData ? `
+    <div class="panel">
+      <div class="panel-head">
+        <div class="chart-legend">
+          <span><i class="legend-dot income"></i>Доходы</span>
+          <span><i class="legend-dot expense"></i>Расходы</span>
+        </div>
+        <label class="inline-select">Период
+          <select id="an-months">
+            ${[6, 12, 24].map((m) => `<option value="${m}" ${an.months === m ? 'selected' : ''}>${m} мес.</option>`).join('')}
+          </select>
+        </label>
+      </div>
+      <div class="chart-scroll">${buildMonthlyChart(monthly.items)}</div>
+    </div>
+    <div class="table-wrap" style="margin-top:14px">
+      <table class="data">
+        <thead>
+          <tr><th>Месяц</th><th class="num">Доходы</th><th class="num">Расходы</th>
+              <th class="num">Баланс</th><th class="num">Норма сбережений</th></tr>
+        </thead>
+        <tbody>
+          ${monthly.items.map((i) => `
+            <tr>
+              <td style="text-transform:capitalize">${monthLabel(i.month)}</td>
+              <td class="num amount income">${fmtMoney(i.income)}</td>
+              <td class="num amount expense">${fmtMoney(i.expense)}</td>
+              <td class="num" style="color:${i.balance < 0 ? 'var(--rust)' : 'var(--green)'};font-weight:600">${fmtMoney(i.balance)}</td>
+              <td class="num">${i.savings_rate == null ? '—' : `${i.savings_rate}%`}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>` : `
+    <div class="empty">
+      <div class="empty-mark">◔</div>
+      <h3>Данных для графика пока нет</h3>
+      <p>Добавьте доходы и расходы — динамика появится автоматически.</p>
+      <a class="btn btn-primary" href="#/transactions">Добавить операцию</a>
+    </div>`;
+
+  const maxShare = Math.max(1, ...cats.items.map((i) => i.share));
+  const catsBlock = cats.items.length ? `
+    <div class="cat-share-list">
+      ${cats.items.map((i) => `
+        <div class="cat-share-row">
+          <div class="cat-row-head">
+            <span class="cat-name">${esc(i.name)}</span>
+            <span class="cat-figures"><b>${fmtMoney(i.amount)}</b> · ${i.share}%</span>
+          </div>
+          <div class="share-bar"><i class="${an.catType}" style="width:${(i.share / maxShare * 100).toFixed(1)}%"></i></div>
+          <span class="cat-count">Операций: ${i.count}</span>
+        </div>`).join('')}
+    </div>` : `
+    <div class="empty">
+      <div class="empty-mark">∅</div>
+      <h3>${an.catType === 'expense' ? 'Расходов' : 'Доходов'} за этот месяц нет</h3>
+      <p>Выберите другой месяц или добавьте операции.</p>
+    </div>`;
+
+  const diffClass = (v) => (v > 0 ? 'is-up' : v < 0 ? 'is-down' : '');
+  const pctText = (item) => {
+    if (item.pct == null) return item.diff === 0 ? '—' : 'новое';
+    const sign = item.pct > 0 ? '+' : '';
+    return `${sign}${item.pct}%`;
+  };
+  const deltaBlock = (title, items, emptyText) => `
+    <div class="delta-col">
+      <div class="section-label" style="margin-top:0">${title}</div>
+      ${items.length ? items.map((i) => `
+        <div class="delta-row">
+          <span>${esc(i.name)} <small>${i.type === 'income' ? 'доход' : 'расход'}</small></span>
+          <b class="${diffClass(i.diff)}">${i.diff > 0 ? '+' : '−'}${fmtMoney(Math.abs(i.diff))}</b>
+        </div>`).join('') : `<p class="panel-sub">${emptyText}</p>`}
+    </div>`;
+
+  view.innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">Аналитика</h1>
+        <p class="page-sub">Динамика по месяцам, структура категорий и сравнение периодов</p>
+      </div>
+      ${monthSwitchHtml()}
+    </div>
+
+    <div class="section-label" style="margin-top:0">Динамика по месяцам</div>
+    ${monthlyBlock}
+
+    <div class="section-label">Структура: ${an.catType === 'expense' ? 'расходы' : 'доходы'} за ${monthLabel(state.month)}</div>
+    <div class="tabs" role="tablist" style="margin-bottom:14px">
+      <button type="button" data-cat-type="expense" class="${an.catType === 'expense' ? 'active' : ''}">Расходы</button>
+      <button type="button" data-cat-type="income" class="${an.catType === 'income' ? 'active' : ''}">Доходы</button>
+    </div>
+    <div class="cat-total">Всего: <b>${fmtMoney(cats.total)}</b></div>
+    ${catsBlock}
+
+    <div class="section-label">Сравнение периодов</div>
+    <div class="panel">
+      <form id="cmp-form" class="cmp-form" novalidate>
+        <fieldset class="cmp-period">
+          <legend>Период 1 (было)</legend>
+          <div class="field"><label for="c-from1">С</label><input id="c-from1" type="date" value="${cmp.from1}"></div>
+          <div class="field"><label for="c-to1">По</label><input id="c-to1" type="date" value="${cmp.to1}"></div>
+        </fieldset>
+        <fieldset class="cmp-period">
+          <legend>Период 2 (стало)</legend>
+          <div class="field"><label for="c-from2">С</label><input id="c-from2" type="date" value="${cmp.from2}"></div>
+          <div class="field"><label for="c-to2">По</label><input id="c-to2" type="date" value="${cmp.to2}"></div>
+        </fieldset>
+        <button class="btn btn-primary" type="submit" style="align-self:flex-end">Сравнить</button>
+      </form>
+
+      <div class="stat-grid" style="margin-top:20px">
+        <div class="stat-card is-income">
+          <div class="stat-label">Доходы</div>
+          <div class="stat-value is-positive" style="font-size:24px">${fmtMoney(compare.period2.income)}</div>
+          <div class="stat-hint">было ${fmtMoney(compare.period1.income)} · изменение ${fmtMoney(compare.period2.income - compare.period1.income)}</div>
+        </div>
+        <div class="stat-card is-expense">
+          <div class="stat-label">Расходы</div>
+          <div class="stat-value is-negative" style="font-size:24px">${fmtMoney(compare.period2.expense)}</div>
+          <div class="stat-hint">было ${fmtMoney(compare.period1.expense)} · изменение ${fmtMoney(compare.period2.expense - compare.period1.expense)}</div>
+        </div>
+        <div class="stat-card is-balance">
+          <div class="stat-label">Баланс</div>
+          <div class="stat-value ${compare.period2.balance < 0 ? 'is-negative' : 'is-positive'}" style="font-size:24px">${fmtMoney(compare.period2.balance)}</div>
+          <div class="stat-hint">было ${fmtMoney(compare.period1.balance)} · изменение ${fmtMoney(compare.period2.balance - compare.period1.balance)}</div>
+        </div>
+      </div>
+
+      ${compare.categories.length ? `
+        <div class="table-wrap" style="margin-top:18px">
+          <table class="data">
+            <thead>
+              <tr><th>Категория</th><th>Тип</th><th class="num">Было</th><th class="num">Стало</th>
+                  <th class="num">Изменение</th><th class="num">%</th></tr>
+            </thead>
+            <tbody>
+              ${compare.categories.map((c) => `
+                <tr>
+                  <td><b>${esc(c.name)}</b></td>
+                  <td><span class="badge ${c.type}">${c.type === 'income' ? 'Доход' : 'Расход'}</span></td>
+                  <td class="num">${fmtMoney(c.amount1)}</td>
+                  <td class="num">${fmtMoney(c.amount2)}</td>
+                  <td class="num ${diffClass(c.diff)}" style="font-weight:600">${c.diff > 0 ? '+' : c.diff < 0 ? '−' : ''}${fmtMoney(Math.abs(c.diff))}</td>
+                  <td class="num ${diffClass(c.diff)}">${pctText(c)}</td>
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+        <div class="delta-grid">
+          ${deltaBlock('Сильнее всего выросли', compare.growth, 'Роста по категориям нет.')}
+          ${deltaBlock('Сильнее всего снизились', compare.decline, 'Снижения по категориям нет.')}
+        </div>` : `
+        <p class="panel-sub" style="margin-top:18px">В выбранных периодах операций нет — сравнивать пока нечего.</p>`}
+    </div>
+  `;
+
+  // Переключатель месяца меняет и период сравнения по умолчанию
+  view.querySelectorAll('[data-shift]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.month = shiftMonth(state.month, +btn.dataset.shift);
+      state.analytics.cmp = null;
+      render();
+    });
+  });
+
+  const monthsSelect = $('#an-months');
+  if (monthsSelect) {
+    monthsSelect.addEventListener('change', (e) => {
+      an.months = +e.target.value;
+      renderAnalytics().catch((err) => toast(err.message, true));
+    });
+  }
+
+  view.querySelectorAll('[data-cat-type]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      an.catType = btn.dataset.catType;
+      renderAnalytics().catch((err) => toast(err.message, true));
+    });
+  });
+
+  $('#cmp-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    an.cmp = {
+      from1: $('#c-from1').value,
+      to1: $('#c-to1').value,
+      from2: $('#c-from2').value,
+      to2: $('#c-to2').value,
+    };
+    renderAnalytics().catch((err) => toast(err.message, true));
   });
 }
 
@@ -905,37 +1533,30 @@ async function renderPlanning() {
 
 /* --------------------------- Раздел: Настройки --------------------------- */
 
-async function renderSettings() {
-  const view = $('#view');
-  const catsPayload = await api('/api/categories');
-  const categories = catsPayload.data;
-  const token = localStorage.getItem('bt_token') || '';
-
-  const chipHtml = (c) => `
-    <span class="chip">
-      <button class="chip-edit" data-rename="${c.id}" data-name="${esc(c.name)}" title="Переименовать">${esc(c.name)}</button>
-      <button class="chip-del" data-del-cat="${c.id}" title="Удалить" aria-label="Удалить категорию">✕</button>
-    </span>`;
+function categoriesPanelHtml(categories, isGuest) {
+  const chipHtml = (c) => (isGuest
+    ? `<span class="chip chip-readonly">${esc(c.name)}</span>`
+    : `<span class="chip">
+         <button class="chip-edit" data-rename="${c.id}" data-name="${esc(c.name)}" title="Переименовать">${esc(c.name)}</button>
+         <button class="chip-del" data-del-cat="${c.id}" title="Удалить" aria-label="Удалить категорию">✕</button>
+       </span>`);
 
   const expenseCats = categories.filter((c) => c.kind === 'expense');
   const incomeCats = categories.filter((c) => c.kind === 'income');
 
-  view.innerHTML = `
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">Настройки</h1>
-        <p class="page-sub">Категории, данные и доступ</p>
-      </div>
-    </div>
-
-    <div class="settings-grid">
-      <div class="panel">
-        <h3>Категории расходов</h3>
-        <p class="panel-sub">Нажмите на название, чтобы переименовать.</p>
-        <div class="chip-list">${expenseCats.map(chipHtml).join('') || '<span class="panel-sub">Нет категорий</span>'}</div>
-        <h3 style="margin-top:24px">Категории доходов</h3>
-        <div class="chip-list" style="margin-top:10px">${incomeCats.map(chipHtml).join('') || '<span class="panel-sub">Нет категорий</span>'}</div>
-
+  return `
+    <div class="panel">
+      <h3>Категории расходов</h3>
+      <p class="panel-sub">${isGuest
+        ? 'В гостевом режиме используются стандартные категории — менять их нельзя.'
+        : 'Нажмите на название, чтобы переименовать.'}</p>
+      <div class="chip-list">${expenseCats.map(chipHtml).join('') || '<span class="panel-sub">Нет категорий</span>'}</div>
+      <h3 style="margin-top:24px">Категории доходов</h3>
+      <div class="chip-list" style="margin-top:10px">${incomeCats.map(chipHtml).join('') || '<span class="panel-sub">Нет категорий</span>'}</div>
+      ${isGuest ? `
+        <p class="panel-sub" style="margin:14px 0 0">
+          <a href="#/register">Зарегистрируйтесь</a>, чтобы добавлять и переименовывать категории.
+        </p>` : `
         <form id="add-cat" class="inline-form" style="margin-top:18px">
           <div class="field">
             <label for="c-name">Название</label>
@@ -949,31 +1570,104 @@ async function renderSettings() {
             </select>
           </div>
           <button class="btn btn-primary" type="submit">Добавить</button>
-        </form>
+        </form>`}
+    </div>`;
+}
+
+function guestProfileHtml() {
+  const g = state.user?.guest || { left: 0, limit: 10, used: 0 };
+  return `
+    <div class="panel">
+      <h3>Гостевой режим</h3>
+      <p class="panel-sub">
+        Вы работаете без регистрации: доступно не более ${g.limit} операций, осталось <b>${g.left}</b>.
+        Гостевые данные хранятся 30 дней с последней активности.
+      </p>
+      <div class="profile-actions">
+        <a class="btn btn-primary" href="#/register">Зарегистрироваться</a>
+        <a class="btn btn-ghost" href="#/login">Войти в аккаунт</a>
       </div>
+      <p class="panel-sub" style="margin-top:14px">
+        При регистрации все операции и лимиты перейдут в аккаунт автоматически.
+      </p>
 
-      <div class="panel">
-        <h3>Доступ к данным</h3>
-        <p class="panel-sub">
-          Регистрация не нужна: сервис запоминает этот браузер по токену.
-          Данные хранятся на сервере и переживают очистку истории браузера.
-        </p>
-        <div class="token-box">${esc(token)}</div>
+      <h3 style="margin-top:24px">Экспорт данных</h3>
+      <p class="panel-sub">Скачать все операции в CSV (Excel, «;», UTF-8 с BOM).</p>
+      <button class="btn btn-ghost" id="export-all">Экспорт всех данных (CSV)</button>
+    </div>`;
+}
 
-        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:22px">
-          <button class="btn btn-ghost" id="export-all">Экспорт всех данных (CSV)</button>
+function accountProfileHtml(user) {
+  return `
+    <div class="panel">
+      <h3>Профиль</h3>
+      <p class="panel-sub">Email: <b>${esc(user.email)}</b></p>
+      <form id="profile-form" class="inline-form">
+        <div class="field" data-field="display_name" style="flex:1;min-width:180px">
+          <label for="p-name">Имя</label>
+          <input id="p-name" type="text" maxlength="60" value="${esc(user.display_name || '')}" placeholder="Как к вам обращаться">
+          <span class="error-text"></span>
         </div>
+        <button class="btn btn-primary" type="submit">Сохранить</button>
+      </form>
 
-        <h3>Сброс браузера</h3>
-        <p class="panel-sub">
-          Удаляет токен этого браузера. Данные на сервере останутся,
-          но открыть их с этого браузера без токена будет нельзя.
-        </p>
-        <button class="btn btn-danger" id="reset-browser">Сбросить данные этого браузера</button>
+      <h3 style="margin-top:26px">Смена пароля</h3>
+      <p class="panel-sub">После смены пароля входы на других устройствах завершатся.</p>
+      <form id="password-form" class="auth-form" style="max-width:none">
+        <div class="field" data-field="current_password">
+          <label for="p-current">Текущий пароль</label>
+          <input id="p-current" type="password" autocomplete="current-password">
+          <span class="error-text"></span>
+        </div>
+        <div class="field" data-field="new_password">
+          <label for="p-new">Новый пароль</label>
+          <input id="p-new" type="password" autocomplete="new-password" minlength="8" placeholder="Не короче 8 символов">
+          <span class="error-text"></span>
+        </div>
+        <button class="btn btn-primary" type="submit">Изменить пароль</button>
+      </form>
+
+      <h3 style="margin-top:26px">Экспорт данных</h3>
+      <p class="panel-sub">Скачать все операции в CSV (Excel, «;», UTF-8 с BOM).</p>
+      <button class="btn btn-ghost" id="export-all">Экспорт всех данных (CSV)</button>
+
+      <h3 style="margin-top:26px">Удаление аккаунта</h3>
+      <p class="panel-sub">
+        Аккаунт, операции, категории и лимиты будут удалены без возможности восстановления.
+      </p>
+      <form id="delete-form" class="inline-form">
+        <div class="field" data-field="password" style="flex:1;min-width:180px">
+          <label for="p-del-pass">Пароль для подтверждения</label>
+          <input id="p-del-pass" type="password" autocomplete="current-password">
+          <span class="error-text"></span>
+        </div>
+        <button class="btn btn-danger" type="submit">Удалить аккаунт</button>
+      </form>
+    </div>`;
+}
+
+async function renderSettings() {
+  const view = $('#view');
+  const catsPayload = await api('/api/categories');
+  const categories = catsPayload.data;
+  const user = state.user || {};
+  const isGuest = !!user.is_guest;
+
+  view.innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">Настройки</h1>
+        <p class="page-sub">${isGuest ? 'Категории, гостевой доступ и экспорт' : 'Категории, профиль и безопасность'}</p>
       </div>
+    </div>
+
+    <div class="settings-grid">
+      ${categoriesPanelHtml(categories, isGuest)}
+      ${isGuest ? guestProfileHtml() : accountProfileHtml(user)}
     </div>
   `;
 
+  // --- категории (только для зарегистрированных) ---
   view.querySelectorAll('[data-rename]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const name = prompt('Новое название категории:', btn.dataset.name);
@@ -1004,31 +1698,88 @@ async function renderSettings() {
     });
   });
 
-  $('#add-cat').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const name = $('#c-name').value.trim();
-    if (!name) { toast('Укажите название категории', true); return; }
-    try {
-      await api('/api/categories', {
-        method: 'POST',
-        body: { name, kind: $('#c-kind').value },
-      });
-      toast('Категория добавлена');
-      renderSettings();
-    } catch (err) {
-      toast(err.message, true);
-    }
-  });
+  const addCatForm = $('#add-cat');
+  if (addCatForm) {
+    addCatForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const name = $('#c-name').value.trim();
+      if (!name) { toast('Укажите название категории', true); return; }
+      try {
+        await api('/api/categories', {
+          method: 'POST',
+          body: { name, kind: $('#c-kind').value },
+        });
+        toast('Категория добавлена');
+        renderSettings();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  }
 
+  // --- экспорт ---
   $('#export-all').addEventListener('click', () => {
     downloadCsv().catch(() => toast('Не удалось выгрузить данные', true));
   });
 
-  $('#reset-browser').addEventListener('click', () => {
-    if (!confirm('Удалить токен этого браузера? Данные на сервере останутся, но без токена к ним не будет доступа.')) return;
-    localStorage.removeItem('bt_token');
-    toast('Токен удалён, создаётся новый доступ…');
-    setTimeout(() => location.reload(), 800);
+  if (isGuest) return;
+
+  // --- профиль: имя ---
+  $('#profile-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    clearFieldErrors();
+    const name = $('#p-name').value.trim();
+    try {
+      const res = await api('/api/profile', { method: 'PUT', body: { display_name: name } });
+      applyAuthPayload(res.data);
+      toast('Имя сохранено');
+      renderSettings();
+    } catch (err) {
+      showFieldErrors(err);
+      toast(err.message, true);
+    }
+  });
+
+  // --- смена пароля ---
+  $('#password-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    clearFieldErrors();
+    const payload = {
+      current_password: $('#p-current').value,
+      new_password: $('#p-new').value,
+    };
+    try {
+      const res = await api('/api/profile/password', { method: 'POST', body: payload });
+      applyAuthPayload(res.data);
+      toast('Пароль изменён');
+      renderSettings();
+    } catch (err) {
+      showFieldErrors(err);
+      toast(err.message, true);
+    }
+  });
+
+  // --- удаление аккаунта ---
+  $('#delete-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    clearFieldErrors();
+    const password = $('#p-del-pass').value;
+    if (!password) {
+      showFieldErrors({ fields: { password: 'Введите пароль' } });
+      return;
+    }
+    if (!confirm('Удалить аккаунт и все данные? Отменить будет нельзя.')) return;
+    try {
+      const res = await api('/api/profile', { method: 'DELETE', body: { password }, retry: false });
+      setCsrfToken(res.data.csrf_token);
+      state.user = null;
+      await ensureGuest();
+      toast('Аккаунт и данные удалены');
+      location.hash = '#/overview';
+    } catch (err) {
+      showFieldErrors(err);
+      toast(err.message, true);
+    }
   });
 }
 
@@ -1054,13 +1805,20 @@ function showFieldErrors(err) {
   });
 }
 
-/* --------------------------- Тихое обновление обзора --------------------------- */
-
-function renderOverviewQuiet() {
-  // Обзор обновится при следующем переходе; здесь — ничего не делаем,
-  // чтобы не сбивать фокус с формы.
-}
-
 /* --------------------------- Старт --------------------------- */
 
-render();
+async function init() {
+  try {
+    const payload = await api('/api/auth/me', { retry: false });
+    applyAuthPayload(payload.data);
+  } catch (err) {
+    if (err.status === 401) {
+      await ensureGuest();
+    } else {
+      toast(err.message, true);
+    }
+  }
+  render();
+}
+
+init();
