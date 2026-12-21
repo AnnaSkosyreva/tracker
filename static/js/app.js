@@ -28,6 +28,7 @@ const state = {
   hist: { from: '', to: '', type: '', category: '', q: '', page: 1, items: [], total: 0, pages: 1 },
   user: null,
   analytics: { months: 12, catType: 'expense', cmp: null, cmpResult: null },
+  chat: { open: false, messages: [], busy: false },
 };
 
 /* --------------------------- Утилиты --------------------------- */
@@ -220,6 +221,7 @@ function renderUserMenu() {
       const payload = await api('/api/auth/logout', { method: 'POST', body: {} });
       setCsrfToken(payload.data.csrf_token);
       state.user = null;
+      resetChat();
       await ensureGuest();
       toast('Вы вышли из аккаунта');
       if (location.hash === '#/login') render();
@@ -274,7 +276,8 @@ function routeParams() {
   return new URLSearchParams(query);
 }
 
-async function render() {
+async function render(options = {}) {
+  const keepScroll = Boolean(options && options.keepScroll);
   const name = currentRoute();
   const isPublic = PUBLIC_ROUTES.has(name);
   document.body.classList.toggle('is-auth', isPublic);
@@ -295,10 +298,11 @@ async function render() {
   }
   renderUserMenu();
   renderGuestBanner();
-  window.scrollTo(0, 0);
+  updateChatVisibility();
+  if (!keepScroll) window.scrollTo(0, 0);
 }
 
-window.addEventListener('hashchange', render);
+window.addEventListener('hashchange', () => render());
 
 /* --------------------------- Экраны входа и регистрации --------------------------- */
 
@@ -560,70 +564,39 @@ function bindMonthSwitch(root) {
   });
 }
 
-function progressHtml(pct, { dark = false, status = 'ok' } = {}) {
-  const width = Math.min(pct ?? 0, 100);
-  const cls = ['progress'];
-  if (dark) cls.push('on-dark');
-  if (status === 'near') cls.push('is-near');
-  if (status === 'over') cls.push('is-over');
-  return `<div class="${cls.join(' ')}"><i style="width:${width}%"></i></div>`;
-}
-
 /* --------------------------- Раздел: Обзор --------------------------- */
 
-async function renderOverview() {
-  const data = (await api(`/api/summary/${state.month}`)).data;
-  const view = $('#view');
-  const plan = data.plan;
-
-  const planHtml = plan.has_limits ? `
-    <div class="plan-panel">
-      <div class="section-label">План месяца</div>
-      <div class="plan-row">
-        <div class="plan-figures">
-          <div><span>Лимит</span><strong>${fmtMoney(plan.total)}</strong></div>
-          <div><span>Потрачено</span><strong>${fmtMoney(plan.fact)}</strong></div>
-          <div><span>${plan.left >= 0 ? 'Остаток' : 'Превышение'}</span><strong>${fmtMoney(Math.abs(plan.left))}</strong></div>
-        </div>
-        <div class="plan-pct">${plan.pct ?? 0}%</div>
-      </div>
-      ${progressHtml(plan.pct ?? 0, {
-        dark: true,
-        status: plan.pct > 100 ? 'over' : plan.pct > 80 ? 'near' : 'ok',
-      })}
-      <div class="plan-note">${plan.left >= 0
-        ? `Осталось распределить <strong>${fmtMoney(plan.left)}</strong>`
-        : `Лимит превышен на <strong>${fmtMoney(Math.abs(plan.left))}</strong>`}</div>
-    </div>` : `
-    <div class="plan-panel">
-      <div class="section-label">План месяца</div>
-      <div class="plan-row">
-        <div>
-          <strong style="font-family:var(--font-display);font-size:22px">Лимиты пока не заданы</strong>
-          <div class="plan-note">Задайте лимиты по категориям — и здесь появится прогресс месяца.</div>
-        </div>
-        <a class="btn btn-ghost" href="#/planning">К планированию</a>
-      </div>
-    </div>`;
-
-  const catsHtml = data.categories.length ? `
-    <div class="cat-list">
-      ${data.categories.map((c) => `
-        <div class="cat-row">
+// Список категорий с долями — общий блок для «Обзора» и «Аналитики»
+function catShareHtml(cats, type) {
+  const maxShare = Math.max(1, ...cats.items.map((i) => i.share));
+  return cats.items.length ? `
+    <div class="cat-share-list">
+      ${cats.items.map((i) => `
+        <div class="cat-share-row">
           <div class="cat-row-head">
-            <span class="cat-name">${esc(c.name)}</span>
-            <span class="cat-figures"><b>${fmtMoney(c.fact)}</b> / ${fmtMoney(c.limit)}</span>
+            <span class="cat-name">${esc(i.name)}</span>
+            <span class="cat-figures"><b>${fmtMoney(i.amount)}</b> · ${i.share}%</span>
           </div>
-          ${progressHtml(c.pct ?? 0, { status: c.status })}
-          <span class="cat-status ${c.status}">${STATUS_TEXT[c.status]}${c.pct != null ? ` · ${c.pct}%` : ''}</span>
+          <div class="share-bar"><i class="${type}" style="width:${(i.share / maxShare * 100).toFixed(1)}%"></i></div>
+          <span class="cat-count">Операций: ${i.count}</span>
         </div>`).join('')}
     </div>` : `
     <div class="empty">
-      <div class="empty-mark">◫</div>
-      <h3>Нет лимитов в этом месяце</h3>
-      <p>Добавьте лимиты хотя бы для нескольких категорий.</p>
-      <a class="btn btn-primary" href="#/planning">Задать лимиты</a>
+      <div class="empty-mark">∅</div>
+      <h3>${type === 'expense' ? 'Расходов' : 'Доходов'} за этот месяц нет</h3>
+      <p>Выберите другой месяц или добавьте операции.</p>
     </div>`;
+}
+
+async function renderOverview() {
+  const [dateFrom, dateTo] = monthBounds(state.month);
+  const [summaryPayload, catsPayload] = await Promise.all([
+    api(`/api/summary/${state.month}`),
+    api(`/api/analytics/categories?from=${dateFrom}&to=${dateTo}&type=expense`),
+  ]);
+  const data = summaryPayload.data;
+  const cats = catsPayload.data;
+  const view = $('#view');
 
   const lastHtml = data.last.length ? `
     <div class="table-wrap">
@@ -673,10 +646,9 @@ async function renderOverview() {
       </div>
     </div>
 
-    <div style="margin-top:16px">${planHtml}</div>
-
-    <div class="section-label">Категории с лимитами</div>
-    ${catsHtml}
+    <div class="section-label">Структура: расходы за ${monthLabel(state.month)}</div>
+    <div class="cat-total">Всего: <b>${fmtMoney(cats.total)}</b></div>
+    ${catShareHtml(cats, 'expense')}
 
     <div class="section-label">Последние операции</div>
     ${lastHtml}
@@ -772,7 +744,7 @@ async function renderOpTab() {
                  value="${edit ? esc(edit.note) : ''}">
           <span class="error-text"></span>
         </div>
-        <div class="field" style="flex-direction:row;gap:10px">
+        <div class="field form-actions" style="flex-direction:row;gap:10px">
           <button class="btn btn-primary" type="submit">${edit ? 'Сохранить' : 'Добавить'}</button>
           ${edit ? '<button class="btn btn-ghost" type="button" id="tx-cancel">Отмена</button>' : ''}
         </div>
@@ -1219,24 +1191,7 @@ async function renderAnalytics() {
       <a class="btn btn-primary" href="#/transactions">Добавить операцию</a>
     </div>`;
 
-  const maxShare = Math.max(1, ...cats.items.map((i) => i.share));
-  const catsBlock = cats.items.length ? `
-    <div class="cat-share-list">
-      ${cats.items.map((i) => `
-        <div class="cat-share-row">
-          <div class="cat-row-head">
-            <span class="cat-name">${esc(i.name)}</span>
-            <span class="cat-figures"><b>${fmtMoney(i.amount)}</b> · ${i.share}%</span>
-          </div>
-          <div class="share-bar"><i class="${an.catType}" style="width:${(i.share / maxShare * 100).toFixed(1)}%"></i></div>
-          <span class="cat-count">Операций: ${i.count}</span>
-        </div>`).join('')}
-    </div>` : `
-    <div class="empty">
-      <div class="empty-mark">∅</div>
-      <h3>${an.catType === 'expense' ? 'Расходов' : 'Доходов'} за этот месяц нет</h3>
-      <p>Выберите другой месяц или добавьте операции.</p>
-    </div>`;
+  const catsBlock = catShareHtml(cats, an.catType);
 
   const diffClass = (v) => (v > 0 ? 'is-up' : v < 0 ? 'is-down' : '');
   const pctText = (item) => {
@@ -1773,12 +1728,267 @@ async function renderSettings() {
       const res = await api('/api/profile', { method: 'DELETE', body: { password }, retry: false });
       setCsrfToken(res.data.csrf_token);
       state.user = null;
+      resetChat();
       await ensureGuest();
       toast('Аккаунт и данные удалены');
       location.hash = '#/overview';
     } catch (err) {
       showFieldErrors(err);
       toast(err.message, true);
+    }
+  });
+}
+
+/* --------------------------- ИИ-помощник (чат) --------------------------- */
+
+const CHAT_SUGGESTIONS = ['−450 такси', '+50000 зарплата', 'итоги за декабрь', 'структура расходов'];
+
+function chatHistoryForServer() {
+  return state.chat.messages
+    .filter((m) => !m.isError && (m.role === 'user' || (m.role === 'assistant' && m.text)))
+    .slice(-10)
+    .map((m) => ({ role: m.role, content: m.text }));
+}
+
+function chatMessageHtml(m, idx) {
+  if (m.role === 'user') {
+    return `<div class="chat-msg user"><div class="chat-bubble">${esc(m.text)}</div></div>`;
+  }
+  const engineLabel = m.engine === 'ai' || m.engine === 'confirm'
+    ? 'ИИ-помощник'
+    : m.engine === 'local' ? 'Без ИИ · быстрый разбор'
+      : m.engine === 'fallback' ? 'Без ИИ' : '';
+
+  const actions = (m.actions || []).map((a, ai) => {
+    const undo = a.undo
+      ? (a.undone
+        ? '<span class="chat-undone">отменено</span>'
+        : `<button type="button" class="chat-undo" data-undo-msg="${idx}" data-undo-action="${ai}">${esc(a.undo.label || 'Отменить')}</button>`)
+      : '';
+    return `<div class="chat-action">
+      <span class="chat-action-mark" aria-hidden="true">✓</span>
+      <span class="chat-action-text">${esc(a.summary)}</span>${undo}
+    </div>`;
+  }).join('');
+
+  let pending = '';
+  if (m.pending) {
+    const p = m.pending;
+    if (p.resolved === 'confirmed') {
+      pending = '<div class="chat-pending is-resolved"><span class="chat-pending-note">Подтверждено</span></div>';
+    } else if (p.resolved === 'cancelled') {
+      pending = '<div class="chat-pending is-resolved"><span class="chat-pending-note">Отменено</span></div>';
+    } else {
+      pending = `<div class="chat-pending">
+        <div class="chat-pending-text">${esc(p.description)}</div>
+        <div class="chat-pending-actions">
+          <button type="button" class="btn btn-danger btn-sm" data-confirm-msg="${idx}">Подтвердить</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-cancel-msg="${idx}">Отмена</button>
+        </div>
+      </div>`;
+    }
+  }
+
+  return `<div class="chat-msg assistant">
+    <div class="chat-bubble${m.isError ? ' is-error' : ''}">${esc(m.text)}</div>
+    ${actions ? `<div class="chat-actions">${actions}</div>` : ''}
+    ${pending}
+    ${engineLabel ? `<div class="chat-engine">${engineLabel}</div>` : ''}
+  </div>`;
+}
+
+function renderChat() {
+  const panel = $('#chat-panel');
+  const fab = $('#chat-fab');
+  if (!panel || !fab) return;
+  const visible = state.chat.open && !fab.hidden;
+  panel.hidden = !visible;
+  fab.setAttribute('aria-expanded', visible ? 'true' : 'false');
+  if (!visible) return;
+
+  const box = $('#chat-messages');
+  const msgs = state.chat.messages;
+  const greeting = `Здравствуйте! Помогу записать расход или доход, создать категорию, поставить лимит и посмотреть аналитику.
+Напишите, например: «−450 такси», «+50000 зарплата», «итоги за декабрь» — или задайте вопрос своими словами.`;
+
+  box.innerHTML = `
+    <div class="chat-msg assistant"><div class="chat-bubble">${esc(greeting)}</div></div>
+    ${msgs.length ? '' : `<div class="chat-suggestions">
+      ${CHAT_SUGGESTIONS.map((s) => `<button type="button" class="chat-suggest" data-suggest="${esc(s)}">${esc(s)}</button>`).join('')}
+    </div>`}
+    ${msgs.map((m, i) => chatMessageHtml(m, i)).join('')}
+    ${state.chat.busy ? '<div class="chat-msg assistant"><div class="chat-bubble chat-typing">Печатаю…</div></div>' : ''}
+  `;
+
+  box.querySelectorAll('[data-suggest]').forEach((btn) => {
+    btn.addEventListener('click', () => sendChatMessage(btn.dataset.suggest));
+  });
+  box.querySelectorAll('[data-undo-msg]').forEach((btn) => {
+    btn.addEventListener('click', () => undoChatAction(+btn.dataset.undoMsg, +btn.dataset.undoAction));
+  });
+  box.querySelectorAll('[data-confirm-msg]').forEach((btn) => {
+    btn.addEventListener('click', () => confirmChatAction(+btn.dataset.confirmMsg));
+  });
+  box.querySelectorAll('[data-cancel-msg]').forEach((btn) => {
+    btn.addEventListener('click', () => cancelChatAction(+btn.dataset.cancelMsg));
+  });
+  box.scrollTop = box.scrollHeight;
+}
+
+let chatRefreshTimer = null;
+
+// Обновить текущий экран после действия из чата, не сбрасывая прокрутку
+function scheduleChatRefresh() {
+  clearTimeout(chatRefreshTimer);
+  chatRefreshTimer = setTimeout(async () => {
+    try {
+      await refreshMe();
+      await render({ keepScroll: true });
+    } catch { /* обновление экрана не критично */ }
+  }, 0);
+}
+
+function applyChatResponse(data) {
+  state.chat.messages.push({
+    role: 'assistant',
+    text: data.reply || '',
+    engine: data.engine || null,
+    actions: data.actions || [],
+    pending: data.pending || null,
+  });
+  if (data.refresh) scheduleChatRefresh();
+}
+
+function pushChatError(message) {
+  state.chat.messages.push({
+    role: 'assistant',
+    text: message || 'Не удалось получить ответ',
+    engine: null,
+    actions: [],
+    pending: null,
+    isError: true,
+  });
+}
+
+async function sendChatMessage(text) {
+  const clean = String(text || '').trim();
+  if (!clean || state.chat.busy) return;
+  const history = chatHistoryForServer();
+  state.chat.messages.push({ role: 'user', text: clean, actions: [], pending: null, engine: null });
+  state.chat.busy = true;
+  renderChat();
+  try {
+    const payload = await api('/api/ai/chat', { method: 'POST', body: { message: clean, history } });
+    applyChatResponse(payload.data);
+  } catch (err) {
+    pushChatError(err.message);
+  } finally {
+    state.chat.busy = false;
+    renderChat();
+  }
+}
+
+async function confirmChatAction(msgIndex) {
+  const msg = state.chat.messages[msgIndex];
+  if (!msg || !msg.pending || msg.pending.resolved || state.chat.busy) return;
+  state.chat.busy = true;
+  renderChat();
+  try {
+    const payload = await api('/api/ai/chat', { method: 'POST', body: { confirm_token: msg.pending.token } });
+    msg.pending.resolved = 'confirmed';
+    applyChatResponse(payload.data);
+  } catch (err) {
+    pushChatError(err.message);
+  } finally {
+    state.chat.busy = false;
+    renderChat();
+  }
+}
+
+function cancelChatAction(msgIndex) {
+  const msg = state.chat.messages[msgIndex];
+  if (!msg || !msg.pending || msg.pending.resolved) return;
+  msg.pending.resolved = 'cancelled';
+  state.chat.messages.push({
+    role: 'assistant', text: 'Действие отменено.', engine: null, actions: [], pending: null,
+  });
+  renderChat();
+}
+
+async function undoChatAction(msgIndex, actionIndex) {
+  const msg = state.chat.messages[msgIndex];
+  const action = msg && msg.actions ? msg.actions[actionIndex] : null;
+  if (!action || !action.undo || action.undone) return;
+  try {
+    await api(action.undo.url, { method: action.undo.method || 'DELETE' });
+    action.undone = true;
+    toast('Операция отменена');
+    renderChat();
+    await refreshMe();
+    await render({ keepScroll: true });
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function resetChat() {
+  state.chat = { open: false, messages: [], busy: false };
+  renderChat();
+}
+
+function updateChatVisibility() {
+  const fab = $('#chat-fab');
+  if (!fab) return;
+  const hide = PUBLIC_ROUTES.has(currentRoute());
+  fab.hidden = hide;
+  if (hide) state.chat.open = false;
+  renderChat();
+}
+
+function resizeChatInput() {
+  const input = $('#chat-input');
+  if (!input) return;
+  input.style.height = 'auto';
+  input.style.height = `${Math.min(input.scrollHeight, 110)}px`;
+}
+
+function initChat() {
+  const fab = $('#chat-fab');
+  const form = $('#chat-form');
+  const input = $('#chat-input');
+  const closeBtn = $('#chat-close');
+  if (!fab || !form || !input || !closeBtn) return;
+
+  fab.addEventListener('click', () => {
+    state.chat.open = !state.chat.open;
+    renderChat();
+    if (state.chat.open) setTimeout(() => input.focus(), 0);
+  });
+  closeBtn.addEventListener('click', () => {
+    state.chat.open = false;
+    renderChat();
+    fab.focus();
+  });
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (state.chat.busy) return;
+    const text = input.value;
+    input.value = '';
+    resizeChatInput();
+    sendChatMessage(text);
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      form.requestSubmit();
+    }
+  });
+  input.addEventListener('input', resizeChatInput);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && state.chat.open) {
+      state.chat.open = false;
+      renderChat();
+      fab.focus();
     }
   });
 }
@@ -1818,6 +2028,7 @@ async function init() {
       toast(err.message, true);
     }
   }
+  initChat();
   render();
 }
 

@@ -41,6 +41,32 @@
     <a href="#/settings" data-nav="settings"><span class="bn-icon">⚙</span>Настройки</a>
   </nav>
 
+  <button class="chat-fab" id="chat-fab" type="button" aria-label="Открыть помощника"
+          aria-expanded="false" aria-controls="chat-panel" hidden>
+    <svg class="chat-fab-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"
+         fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 5h16v11H9l-5 4z"></path>
+    </svg>
+    <span>Помощник</span>
+  </button>
+
+  <section class="chat-panel" id="chat-panel" aria-label="ИИ-помощник по бюджету" hidden>
+    <header class="chat-head">
+      <div>
+        <div class="chat-title">Помощник</div>
+        <div class="chat-sub">Операции, категории, лимиты и аналитика</div>
+      </div>
+      <button type="button" class="icon-btn" id="chat-close" aria-label="Закрыть чат">✕</button>
+    </header>
+    <div class="chat-messages" id="chat-messages" role="log" aria-live="polite"></div>
+    <form class="chat-form" id="chat-form" novalidate>
+      <textarea id="chat-input" rows="1" maxlength="500" autocomplete="off"
+                aria-label="Сообщение помощнику"
+                placeholder="Например: −450 такси"></textarea>
+      <button class="btn btn-primary btn-sm" type="submit" id="chat-send">Отправить</button>
+    </form>
+  </section>
+
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script src="/static/js/app.js"></script>

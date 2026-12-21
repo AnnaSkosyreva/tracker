@@ -20,8 +20,10 @@ from flask import Flask, Response, current_app, g, jsonify, render_template, req
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_wtf.csrf import CSRFError, CSRFProtect, generate_csrf
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from werkzeug.security import check_password_hash, generate_password_hash
 
+import ai_chat
 import mail
 from db import (
     GUEST_TRANSACTION_LIMIT,
@@ -33,6 +35,15 @@ from db import (
     new_id,
     seed_user,
 )
+
+# Локальный запуск: подхватить переменные из app/.env (ключ ИИ и т. п.).
+# Уже заданные переменные окружения имеют приоритет.
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+except ImportError:  # python-dotenv необязателен
+    pass
 
 MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -236,6 +247,14 @@ def create_app(config: dict | None = None) -> Flask:
         RATELIMIT_ENABLED=os.environ.get("RATELIMIT_ENABLED", "true").strip().lower() != "false",
         RATELIMIT_STORAGE_URI=os.environ.get("RATELIMIT_STORAGE_URI", "memory://"),
         APP_BASE_URL=(os.environ.get("APP_BASE_URL") or "http://127.0.0.1:5000").rstrip("/"),
+        # ИИ-помощник: ProxyAPI (единый адрес https://api.proxyapi.ru/v1, модель DeepSeek)
+        LLM_API_KEY=(os.environ.get("LLM_API_KEY") or os.environ.get("PROXYAPI_KEY") or "").strip(),
+        LLM_BASE_URL=(os.environ.get("LLM_BASE_URL") or ai_chat.DEFAULT_BASE_URL).strip(),
+        LLM_MODEL=(os.environ.get("LLM_MODEL") or ai_chat.DEFAULT_MODEL).strip(),
+        LLM_REASONING_EFFORT=os.environ.get("LLM_REASONING_EFFORT", ai_chat.DEFAULT_REASONING_EFFORT),
+        LLM_TIMEOUT=os.environ.get("LLM_TIMEOUT") or str(ai_chat.DEFAULT_TIMEOUT),
+        AI_MODE=(os.environ.get("AI_MODE") or "auto").strip().lower(),
+        TZ_OFFSET_HOURS=os.environ.get("TZ_OFFSET_HOURS") or str(ai_chat.DEFAULT_TZ_OFFSET_HOURS),
     )
     if config:
         app.config.update(config)
@@ -1237,6 +1256,563 @@ def register_routes(app: Flask) -> None:
             "growth": [i for _, i in growth[:3]],
             "decline": [i for _, i in decline[:3]],
         }})
+
+    # -----------------------------------------------------------------------
+    # ИИ-помощник: чат, операции, категории, аналитика, лимиты
+    # -----------------------------------------------------------------------
+
+    AI_MUTATING_TOOLS = {
+        "add_transaction", "create_category", "rename_category", "delete_category",
+        "delete_transaction", "set_limit", "delete_limit",
+    }
+    AI_CONFIRM_TOOLS = {"delete_category", "delete_transaction", "delete_limit"}
+
+    def ai_today():
+        return ai_chat.local_today(
+            current_app.config.get("TZ_OFFSET_HOURS", ai_chat.DEFAULT_TZ_OFFSET_HOURS)
+        )
+
+    def ai_serializer():
+        return URLSafeTimedSerializer(current_app.secret_key, salt="ai-confirm")
+
+    def ai_norm_kind(value):
+        text = str(value or "").strip().lower()
+        if text in ("income", "доход", "доходы", "поступление"):
+            return "income"
+        if text in ("expense", "расход", "расходы", "трата", "траты"):
+            return "expense"
+        return None
+
+    def ai_parse_date(value, field="date"):
+        """Дата от модели: принимаем и ГГГГ-ММ-ДД, и ДД.ММ.ГГГГ / ДД.ММ."""
+        text = str(value or "").strip()
+        match = re.match(r"^(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?$", text)
+        if match:
+            day, mon = int(match.group(1)), int(match.group(2))
+            year = int(match.group(3)) if match.group(3) else ai_today().year
+            text = f"{year:04d}-{mon:02d}-{day:02d}"
+        return parse_date(text, field)
+
+    def ai_month_arg(args):
+        raw = args.get("month")
+        if raw in (None, ""):
+            return ai_today().strftime("%Y-%m")
+        return parse_month(raw)
+
+    def ai_categories_rows(db, kind=None):
+        sql = "SELECT * FROM categories WHERE user_id = ?"
+        params = [g.user["id"]]
+        if kind in ("income", "expense"):
+            sql += " AND kind = ?"
+            params.append(kind)
+        sql += " ORDER BY is_default DESC, name"
+        return [dict(r) for r in db.execute(sql, params).fetchall()]
+
+    def ai_require_category(db, name, kind=None):
+        """Найти категорию пользователя по названию/синониму или понятно объяснить, почему не вышло."""
+        if not str(name or "").strip():
+            raise ApiError("VALIDATION_ERROR", "Не указана категория")
+        row = ai_chat.find_category(name, ai_categories_rows(db, kind), kind)
+        if row is None:
+            pool = ai_categories_rows(db, kind)
+            names = ", ".join(c["name"] for c in pool) or "нет"
+            what = "расходов" if kind == "expense" else "доходов" if kind == "income" else "операций"
+            if kind is None and any(ai_chat.norm_text(c["name"]) == ai_chat.norm_text(name) for c in pool):
+                raise ApiError("VALIDATION_ERROR",
+                               f"Название «{name}» есть и среди доходов, и среди расходов — уточните тип категории")
+            raise ApiError("NOT_FOUND", f"Категория «{name}» не найдена. Доступные категории {what}: {names}.")
+        return row
+
+    # --- инструменты (действия, доступные ИИ-помощнику) ---
+
+    def ai_tool_add_transaction(args, confirmed=False):
+        db = get_db()
+        tx_type = ai_norm_kind(args.get("type"))
+        if tx_type is None:
+            raise ApiError("VALIDATION_ERROR", "Тип операции должен быть income (доход) или expense (расход)")
+        amount = parse_amount(args.get("amount"))
+        tx_date = ai_parse_date(args.get("date") or ai_today().isoformat())
+        category = ai_require_category(db, args.get("category"), tx_type)
+        note = parse_note(args.get("note"))
+        if not note:
+            # Страховка: модель не заполнила описание — берём текст пользователя
+            # без суммы, даты и слов-команд, если он не совпадает с категорией
+            note = parse_note(ai_chat.derive_note(
+                getattr(g, "ai_user_text", ""), category["name"], ai_today()))
+        if db.is_guest(g.user):
+            used = guest_info(db, g.user)["used"]
+            if used >= GUEST_TRANSACTION_LIMIT:
+                raise ApiError(
+                    "GUEST_LIMIT",
+                    f"Гостевой режим: доступно не более {GUEST_TRANSACTION_LIMIT} операций. "
+                    "Зарегистрируйтесь, чтобы продолжать без ограничений — данные сохранятся.",
+                    403,
+                )
+        tx_id = new_id()
+        db.execute(
+            "INSERT INTO transactions (id, user_id, type, amount, date, category_id, note)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (tx_id, g.user["id"], tx_type, amount, tx_date, category["id"], note),
+        )
+        db.commit()
+        return {"ok": True, "transaction": tx_dict(tx_payload(db, tx_id))}
+
+    def ai_tool_list_categories(args, confirmed=False):
+        kind = ai_norm_kind(args.get("kind"))
+        rows = ai_categories_rows(get_db(), kind)
+        return {"ok": True, "categories": [{"name": r["name"], "kind": r["kind"]} for r in rows]}
+
+    def ai_tool_create_category(args, confirmed=False):
+        db = get_db()
+        forbid_guest(db)
+        name = parse_name(args.get("name"))
+        kind = ai_norm_kind(args.get("kind"))
+        if kind is None:
+            raise ApiError("VALIDATION_ERROR", "Укажите тип категории: expense (расход) или income (доход)")
+        name_eq, name_param = db.casefold_equals("name", name)
+        dup = db.execute(
+            f"SELECT 1 FROM categories WHERE user_id = ? AND kind = ? AND {name_eq}",
+            (g.user["id"], kind, name_param),
+        ).fetchone()
+        if dup:
+            raise ApiError("VALIDATION_ERROR", "Категория с таким названием уже есть")
+        category_id = new_id()
+        db.execute(
+            "INSERT INTO categories (id, user_id, name, kind) VALUES (?, ?, ?, ?)",
+            (category_id, g.user["id"], name, kind),
+        )
+        db.commit()
+        return {"ok": True, "category": {"id": category_id, "name": name, "kind": kind}}
+
+    def ai_tool_rename_category(args, confirmed=False):
+        db = get_db()
+        forbid_guest(db)
+        kind = ai_norm_kind(args.get("kind"))
+        current = ai_require_category(db, args.get("name"), kind)
+        new_name = parse_name(args.get("new_name"))
+        name_eq, name_param = db.casefold_equals("name", new_name)
+        dup = db.execute(
+            f"SELECT 1 FROM categories WHERE user_id = ? AND kind = ?"
+            f" AND {name_eq} AND id != ?",
+            (g.user["id"], current["kind"], name_param, current["id"]),
+        ).fetchone()
+        if dup:
+            raise ApiError("VALIDATION_ERROR", "Категория с таким названием уже есть")
+        db.execute("UPDATE categories SET name = ? WHERE id = ? AND user_id = ?",
+                   (new_name, current["id"], g.user["id"]))
+        db.commit()
+        return {"ok": True, "old_name": current["name"],
+                "category": {"id": current["id"], "name": new_name, "kind": current["kind"]}}
+
+    def ai_tool_delete_category(args, confirmed=False):
+        db = get_db()
+        forbid_guest(db)
+        current = ai_require_category(db, args.get("name"), ai_norm_kind(args.get("kind")))
+        if not confirmed:
+            return {"confirmation_required": True,
+                    "description": f"удалить категорию «{current['name']}»?"}
+        used_tx = db.execute(
+            "SELECT COUNT(*) AS n FROM transactions WHERE category_id = ? AND user_id = ?",
+            (current["id"], g.user["id"]),
+        ).fetchone()["n"]
+        used_budget = db.execute(
+            "SELECT COUNT(*) AS n FROM budgets WHERE category_id = ? AND user_id = ?",
+            (current["id"], g.user["id"]),
+        ).fetchone()["n"]
+        if used_tx or used_budget:
+            raise ApiError(
+                "CONFLICT",
+                f"Категорию «{current['name']}» нельзя удалить: по ней есть операции ({used_tx}) "
+                f"или лимиты ({used_budget}). Сначала удалите или перенесите связанные записи.",
+                409,
+            )
+        db.execute("DELETE FROM categories WHERE id = ? AND user_id = ?",
+                   (current["id"], g.user["id"]))
+        db.commit()
+        return {"ok": True, "name": current["name"]}
+
+    def ai_tool_list_transactions(args, confirmed=False):
+        db = get_db()
+        clauses = ["t.user_id = ?"]
+        params = [g.user["id"]]
+        tx_type = ai_norm_kind(args.get("type"))
+        if tx_type:
+            clauses.append("t.type = ?")
+            params.append(tx_type)
+        if args.get("date_from"):
+            clauses.append("t.date >= ?")
+            params.append(ai_parse_date(args.get("date_from"), "date_from"))
+        if args.get("date_to"):
+            clauses.append("t.date <= ?")
+            params.append(ai_parse_date(args.get("date_to"), "date_to"))
+        if args.get("category"):
+            category = ai_require_category(db, args.get("category"), tx_type)
+            clauses.append("t.category_id = ?")
+            params.append(category["id"])
+        try:
+            limit = int(args.get("limit", 10))
+        except (TypeError, ValueError):
+            limit = 10
+        limit = max(1, min(limit, 50))
+        rows = db.execute(
+            TX_SELECT + " WHERE " + " AND ".join(clauses)
+            + " ORDER BY t.date DESC, t.created_at DESC LIMIT ?",
+            params + [limit],
+        ).fetchall()
+        items = [tx_dict(r) for r in rows]
+        return {"ok": True, "count": len(items), "items": items}
+
+    def ai_tool_delete_transaction(args, confirmed=False):
+        db = get_db()
+        tx_id = str(args.get("id") or "").strip()
+        if not tx_id:
+            raise ApiError("VALIDATION_ERROR", "Не указан идентификатор операции")
+        current = tx_payload(db, tx_id)
+        if not confirmed:
+            kind = "доход" if current["type"] == "income" else "расход"
+            description = (f"удалить {kind} {ai_chat.fmt_money(to_money(current['amount']))} — "
+                           f"{current['category_name']} от {ai_chat.fmt_date(current['date'])}?")
+            return {"confirmation_required": True, "description": description}
+        db.execute("DELETE FROM transactions WHERE id = ? AND user_id = ?",
+                   (current["id"], g.user["id"]))
+        db.commit()
+        return {"ok": True, "transaction": tx_dict(current)}
+
+    def ai_tool_get_summary(args, confirmed=False):
+        db = get_db()
+        month = ai_month_arg(args)
+        date_from, date_to = month_bounds(month)
+        rows = db.execute(
+            "SELECT type, COALESCE(SUM(amount), 0) AS total FROM transactions"
+            " WHERE user_id = ? AND date >= ? AND date <= ? GROUP BY type",
+            (g.user["id"], date_from, date_to),
+        ).fetchall()
+        by_type = {r["type"]: r["total"] for r in rows}
+        incomes = by_type.get("income", 0)
+        expenses = by_type.get("expense", 0)
+        count = db.execute(
+            "SELECT COUNT(*) AS n FROM transactions"
+            " WHERE user_id = ? AND date >= ? AND date <= ?",
+            (g.user["id"], date_from, date_to),
+        ).fetchone()["n"]
+        return {"ok": True, "month": month, "incomes": to_money(incomes),
+                "expenses": to_money(expenses), "balance": to_money(incomes - expenses),
+                "count": count}
+
+    def ai_tool_get_category_structure(args, confirmed=False):
+        db = get_db()
+        month = ai_month_arg(args)
+        tx_type = ai_norm_kind(args.get("type")) or "expense"
+        date_from, date_to = month_bounds(month)
+        rows = db.execute(
+            "SELECT c.id AS category_id, c.name, SUM(t.amount) AS total, COUNT(*) AS cnt"
+            " FROM transactions t JOIN categories c ON c.id = t.category_id"
+            " WHERE t.user_id = ? AND t.type = ? AND t.date >= ? AND t.date <= ?"
+            " GROUP BY c.id, c.name ORDER BY SUM(t.amount) DESC, c.name",
+            (g.user["id"], tx_type, date_from, date_to),
+        ).fetchall()
+        grand = sum(r["total"] for r in rows)
+        items = [{
+            "name": r["name"],
+            "amount": to_money(r["total"]),
+            "share": round(r["total"] / grand * 100, 1) if grand else 0.0,
+            "count": r["cnt"],
+        } for r in rows]
+        return {"ok": True, "month": month, "type": tx_type,
+                "total": to_money(grand), "items": items}
+
+    def ai_tool_get_monthly_dynamics(args, confirmed=False):
+        db = get_db()
+        to_month = ai_month_arg(args)
+        try:
+            months = int(args.get("months", 6))
+        except (TypeError, ValueError):
+            months = 6
+        if months < 1 or months > 24:
+            raise ApiError("VALIDATION_ERROR", "Параметр months — от 1 до 24")
+        month_list = month_range(to_month, months)
+        start = month_bounds(month_list[0])[0]
+        end = month_bounds(month_list[-1])[1]
+        rows = db.execute(
+            "SELECT substr(date, 1, 7) AS month, type, COALESCE(SUM(amount), 0) AS total"
+            " FROM transactions WHERE user_id = ? AND date >= ? AND date <= ?"
+            " GROUP BY substr(date, 1, 7), type",
+            (g.user["id"], start, end),
+        ).fetchall()
+        agg = {(r["month"], r["type"]): r["total"] for r in rows}
+        items = []
+        for m in month_list:
+            inc = agg.get((m, "income"), 0)
+            exp = agg.get((m, "expense"), 0)
+            balance = inc - exp
+            items.append({
+                "month": m,
+                "income": to_money(inc),
+                "expense": to_money(exp),
+                "balance": to_money(balance),
+                "savings_rate": round(balance / inc * 100, 1) if inc > 0 else None,
+            })
+        return {"ok": True, "to": to_month, "months": months, "items": items}
+
+    def ai_tool_compare_periods(args, confirmed=False):
+        db = get_db()
+        vals = {name: ai_parse_date(args.get(name), name)
+                for name in ("from1", "to1", "from2", "to2")}
+        for suffix in ("1", "2"):
+            if vals[f"from{suffix}"] > vals[f"to{suffix}"]:
+                raise ApiError("VALIDATION_ERROR", "Дата начала больше даты окончания")
+
+        def totals(date_from, date_to):
+            rows = db.execute(
+                "SELECT type, COALESCE(SUM(amount), 0) AS total FROM transactions"
+                " WHERE user_id = ? AND date >= ? AND date <= ? GROUP BY type",
+                (g.user["id"], date_from, date_to),
+            ).fetchall()
+            by = {r["type"]: r["total"] for r in rows}
+            inc = by.get("income", 0)
+            exp = by.get("expense", 0)
+            return {"from": date_from, "to": date_to, "income": to_money(inc),
+                    "expense": to_money(exp), "balance": to_money(inc - exp)}
+
+        def by_category(date_from, date_to):
+            rows = db.execute(
+                "SELECT t.type, c.id AS category_id, c.name, SUM(t.amount) AS total"
+                " FROM transactions t JOIN categories c ON c.id = t.category_id"
+                " WHERE t.user_id = ? AND t.date >= ? AND t.date <= ?"
+                " GROUP BY t.type, c.id, c.name",
+                (g.user["id"], date_from, date_to),
+            ).fetchall()
+            return {(r["type"], r["category_id"]): r for r in rows}
+
+        p1 = totals(vals["from1"], vals["to1"])
+        p2 = totals(vals["from2"], vals["to2"])
+        cats1 = by_category(vals["from1"], vals["to1"])
+        cats2 = by_category(vals["from2"], vals["to2"])
+        categories, growth, decline = [], [], []
+        for key in set(cats1) | set(cats2):
+            row = cats2.get(key) or cats1[key]
+            a1 = cats1[key]["total"] if key in cats1 else 0
+            a2 = cats2[key]["total"] if key in cats2 else 0
+            diff = a2 - a1
+            item = {
+                "type": key[0],
+                "name": row["name"],
+                "amount1": to_money(a1),
+                "amount2": to_money(a2),
+                "diff": to_money(diff),
+                "pct": round(diff / a1 * 100, 1) if a1 > 0 else None,
+            }
+            categories.append(item)
+            if diff > 0:
+                growth.append(item)
+            elif diff < 0:
+                decline.append(item)
+        growth.sort(key=lambda i: (-i["diff"], i["name"]))
+        decline.sort(key=lambda i: (i["diff"], i["name"]))
+        categories.sort(key=lambda i: (-abs(i["diff"]), i["name"]))
+        return {"ok": True, "period1": p1, "period2": p2, "categories": categories,
+                "growth": growth[:3], "decline": decline[:3]}
+
+    def ai_tool_get_budget(args, confirmed=False):
+        db = get_db()
+        month = ai_month_arg(args)
+        items = budget_items(db, month)
+        plan_total = sum(int(round(i["limit"] * 100)) for i in items)
+        fact_total = sum(int(round(i["fact"] * 100)) for i in items)
+        return {"ok": True, "month": month, "items": items,
+                "totals": {"plan": to_money(plan_total), "fact": to_money(fact_total),
+                           "left": to_money(plan_total - fact_total)}}
+
+    def ai_tool_set_limit(args, confirmed=False):
+        db = get_db()
+        month = ai_month_arg(args)
+        limit_cents = parse_amount(args.get("amount"), "amount", allow_zero=True)
+        category = ai_require_category(db, args.get("category"), "expense")
+        db.execute(
+            "INSERT INTO budgets (id, user_id, month, category_id, limit_amount)"
+            " VALUES (?, ?, ?, ?, ?)"
+            " ON CONFLICT (user_id, month, category_id)"
+            " DO UPDATE SET limit_amount = excluded.limit_amount",
+            (new_id(), g.user["id"], month, category["id"], limit_cents),
+        )
+        db.commit()
+        items = [i for i in budget_items(db, month) if i["category_id"] == category["id"]]
+        return {"ok": True, "month": month, "item": items[0]}
+
+    def ai_tool_delete_limit(args, confirmed=False):
+        db = get_db()
+        month = ai_month_arg(args)
+        category = ai_require_category(db, args.get("category"), "expense")
+        exists = db.execute(
+            "SELECT 1 FROM budgets WHERE user_id = ? AND month = ? AND category_id = ?",
+            (g.user["id"], month, category["id"]),
+        ).fetchone()
+        if exists is None:
+            raise ApiError("NOT_FOUND",
+                           f"Лимит на категорию «{category['name']}» за {ai_chat.month_label(month)} не задан")
+        if not confirmed:
+            return {"confirmation_required": True,
+                    "description": f"удалить лимит на категорию «{category['name']}» "
+                                   f"за {ai_chat.month_label(month)}?"}
+        db.execute("DELETE FROM budgets WHERE user_id = ? AND month = ? AND category_id = ?",
+                   (g.user["id"], month, category["id"]))
+        db.commit()
+        return {"ok": True, "month": month, "name": category["name"]}
+
+    AI_TOOL_HANDLERS = {
+        "add_transaction": ai_tool_add_transaction,
+        "list_categories": ai_tool_list_categories,
+        "create_category": ai_tool_create_category,
+        "rename_category": ai_tool_rename_category,
+        "delete_category": ai_tool_delete_category,
+        "list_transactions": ai_tool_list_transactions,
+        "delete_transaction": ai_tool_delete_transaction,
+        "get_summary": ai_tool_get_summary,
+        "get_category_structure": ai_tool_get_category_structure,
+        "get_monthly_dynamics": ai_tool_get_monthly_dynamics,
+        "compare_periods": ai_tool_compare_periods,
+        "get_budget": ai_tool_get_budget,
+        "set_limit": ai_tool_set_limit,
+        "delete_limit": ai_tool_delete_limit,
+    }
+
+    def ai_execute_tool(name, args, confirmed=False):
+        handler = AI_TOOL_HANDLERS.get(name)
+        if handler is None:
+            return {"ok": False, "error": f"Неизвестное действие: {name}"}
+        try:
+            return handler(args if isinstance(args, dict) else {}, confirmed=confirmed)
+        except ApiError as err:
+            return {"ok": False, "error": err.message, "code": err.code}
+        except Exception:  # noqa: BLE001 — ошибка инструмента не должна ронять чат
+            current_app.logger.exception("Ошибка действия ИИ-помощника: %s", name)
+            return {"ok": False, "error": "Не удалось выполнить действие из-за внутренней ошибки"}
+
+    def ai_build_actions(tool_runs):
+        """Карточки выполненных действий для чата и признак «перерисовать экран»."""
+        actions = []
+        refresh = False
+        for run in tool_runs:
+            result = run.get("result") or {}
+            name = run.get("name")
+            if not result.get("ok") or name not in AI_MUTATING_TOOLS:
+                continue
+            actions.append({
+                "tool": name,
+                "ok": True,
+                "summary": ai_chat.describe_action(name, run.get("args") or {}, result),
+            })
+            refresh = True
+            if name == "add_transaction":
+                actions[-1]["undo"] = {
+                    "method": "DELETE",
+                    "url": f"/api/transactions/{(result.get('transaction') or {}).get('id', '')}",
+                    "label": "Отменить",
+                }
+        return actions, refresh
+
+    def ai_chat_payload(reply, engine, actions=None, pending=None, refresh=False):
+        return jsonify({"data": {
+            "reply": reply,
+            "engine": engine,
+            "actions": actions or [],
+            "pending": pending,
+            "refresh": refresh,
+        }})
+
+    @app.post("/api/ai/chat")
+    @auth_required
+    @limiter.limit("30 per minute")
+    def ai_chat_endpoint():
+        data = get_body()
+        db = get_db()
+        today = ai_today()
+        mode = ai_chat.ai_mode(current_app.config)
+        llm_on = ai_chat.ai_available(current_app.config) and mode != "off"
+
+        # --- подтверждение удаления (подписанный токен из предыдущего ответа) ---
+        confirm_token = data.get("confirm_token")
+        if confirm_token is not None:
+            if not isinstance(confirm_token, str) or not confirm_token:
+                raise ApiError("VALIDATION_ERROR", "Некорректный токен подтверждения")
+            try:
+                payload = ai_serializer().loads(confirm_token, max_age=ai_chat.CONFIRM_TTL_SECONDS)
+            except SignatureExpired:
+                raise ApiError("CONFIRM_EXPIRED", "Время на подтверждение истекло. Повторите запрос.")
+            except BadSignature:
+                raise ApiError("CONFIRM_INVALID", "Подтверждение недействительно. Повторите запрос.")
+            if not isinstance(payload, dict) or payload.get("uid") != g.user["id"]:
+                raise ApiError("CONFIRM_INVALID", "Подтверждение недействительно. Повторите запрос.")
+            tool = str(payload.get("tool") or "")
+            args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
+            if tool not in AI_CONFIRM_TOOLS:
+                raise ApiError("CONFIRM_INVALID", "Подтверждение недействительно. Повторите запрос.")
+            result = ai_execute_tool(tool, args, confirmed=True)
+            reply = ai_chat.format_reply(tool, args, result)
+            actions, refresh = ai_build_actions([{"name": tool, "args": args, "result": result}])
+            return ai_chat_payload(reply, "confirm", actions=actions, refresh=refresh)
+
+        # --- обычное сообщение ---
+        text = data.get("message")
+        if not isinstance(text, str) or not text.strip():
+            raise ApiError("VALIDATION_ERROR", "Введите сообщение", fields={"message": "Обязательное поле"})
+        text = text.strip()
+        if len(text) > ai_chat.MAX_MESSAGE_LEN:
+            raise ApiError("VALIDATION_ERROR",
+                           f"Сообщение слишком длинное — максимум {ai_chat.MAX_MESSAGE_LEN} символов",
+                           fields={"message": "Слишком длинное сообщение"})
+        history = ai_chat.sanitize_history(data.get("history"))
+
+        if ai_chat.is_help_request(text):
+            return ai_chat_payload(ai_chat.help_text(llm_on), "local")
+
+        categories = ai_categories_rows(db)
+
+        # 1) Быстрый разбор без ИИ (в режиме auto — до обращения к модели)
+        local = None
+        if mode != "always":
+            local = ai_chat.parse_local_command(text, today, categories)
+        if local:
+            result = ai_execute_tool(local["tool"], local["args"])
+            actions, refresh = ai_build_actions(
+                [{"name": local["tool"], "args": local["args"], "result": result}])
+            return ai_chat_payload(ai_chat.format_reply(local["tool"], local["args"], result),
+                                   "local", actions=actions, refresh=refresh)
+
+        # 2) Свободный текст — языковая модель
+        if llm_on:
+            g.ai_user_text = text  # исходный текст сообщения — для описания операции
+            system_prompt = ai_chat.build_system_prompt(today, categories, db.is_guest(g.user))
+            try:
+                chat = ai_chat.run_llm_chat(text, history, system_prompt,
+                                            ai_execute_tool, current_app.config)
+            except ai_chat.LlmUnavailable as err:
+                current_app.logger.warning("ИИ-помощник недоступен: %s", err)
+                if mode == "always":
+                    local = ai_chat.parse_local_command(text, today, categories)
+                    if local:
+                        result = ai_execute_tool(local["tool"], local["args"])
+                        actions, refresh = ai_build_actions(
+                            [{"name": local["tool"], "args": local["args"], "result": result}])
+                        return ai_chat_payload(
+                            ai_chat.format_reply(local["tool"], local["args"], result),
+                            "local", actions=actions, refresh=refresh)
+                return ai_chat_payload(ai_chat.FALLBACK_REPLY, "fallback")
+            actions, refresh = ai_build_actions(chat["tool_runs"])
+            pending = None
+            if chat["pending"]:
+                pending_info = chat["pending"]
+                token = ai_serializer().dumps({
+                    "uid": g.user["id"],
+                    "tool": pending_info["tool"],
+                    "args": pending_info["args"],
+                })
+                pending = {"token": token, "description": pending_info["description"]}
+            return ai_chat_payload(chat["reply"], "ai", actions=actions,
+                                   pending=pending, refresh=refresh)
+
+        # 3) Запасной вариант: ИИ не настроен или отключён, а команда не распознана
+        return ai_chat_payload(ai_chat.FALLBACK_REPLY, "fallback")
 
     # -----------------------------------------------------------------------
     # Выгрузка CSV (ТЗ, п. М6: UTF-8 с BOM, разделитель ";")
